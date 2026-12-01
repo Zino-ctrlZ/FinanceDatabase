@@ -50,6 +50,8 @@ from .switcher import (
     list_contracts,
     list_dates,
     ping_proxy,
+    get_theta_version,
+    set_theta_version,
     quote_to_eod_patch,
 )
 from .proxy import PingProxyResult, set_use_proxy, set_should_schedule, get_proxy_url
@@ -99,6 +101,8 @@ __all__ = [
     "list_contracts",
     "list_dates",
     "ping_proxy",
+    "get_theta_version",
+    "set_theta_version",
     "PingProxyResult",
     "set_use_proxy",
     "get_proxy_url",
