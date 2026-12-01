@@ -1,14 +1,35 @@
-"""
-ThetaData API Switcher (Per-call Version Selection)
-===================================================
+"""ThetaData API per-call version switcher with dynamic v2/v3 failover.
 
-This module provides wrappers that choose between V2 and V3 at call time,
-using the THETADATA_USE_V3 environment variable. This avoids locking the
-selection at import time.
+Routes ThetaData API calls to V2 or V3 at call time based on the
+``THETADATA_USE_V3`` environment variable, and automatically fails over to
+the healthy alternate terminal when the active terminal is disconnected or
+unreachable.
+
+Comment density: orchestration
+
+Core Functions:
+    get_theta_version: Return the active terminal version (``"v2"`` or ``"v3"``).
+    set_theta_version: Update ``THETADATA_USE_V3`` in-process to ``"v2"`` or ``"v3"``.
+    ping_proxy: Health-check active terminal and fail over if alternate is healthy.
+
+Processing Flow:
+    1. Evaluate ``_use_v2()`` from ``os.environ["THETADATA_USE_V3"]``.
+    2. Execute the active terminal call (v2 or v3).
+    3. On terminal-down errors (HTTP 474 disconnect, 571 server restart,
+       502/503/504 gateway error, or connection/timeout failure) when
+       ``THETADATA_AUTO_FAILOVER`` is enabled, probe the alternate terminal once.
+    4. If the alternate terminal responds healthy (HTTP 200), flip
+       ``THETADATA_USE_V3`` in-process and retry the call once.
+    5. If both terminals are down, leave ``THETADATA_USE_V3`` unchanged and
+       surface the original error.
 """
 
 import os
+import threading
+from typing import Any, Callable, Optional, Tuple
+
 import pandas as pd
+import requests
 from trade.helpers.Logging import setup_logger
 from .proxy import set_use_proxy, set_should_schedule, get_proxy_url
 from .utils import (
@@ -20,18 +41,217 @@ from .utils import (
     is_theta_data_retrieval_successful,
 )
 from dbase.utils import enforce_bus_hours, add_eod_timestamp
-from ..ThetaExceptions import ThetaDataNotFound, raise_thetadata_exception
+from ..ThetaExceptions import (
+    ThetaDataDisconnected,
+    ThetaDataNotFound,
+    ThetaDataServerRestart,
+    ThetaDataUnknownError,
+    raise_thetadata_exception,
+)
 from .patches import ThetaDataPatchProcessor
 
 logger = setup_logger("dbase.DataAPI.ThetaData.switcher", stream_log_level="WARNING")
 
+_VALID_THETA_VERSIONS: Tuple[str, str] = ("v2", "v3")
+_TERMINAL_DOWN_EXCEPTIONS: Tuple[type, ...] = (
+    ThetaDataDisconnected,
+    ThetaDataServerRestart,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+)
+_GATEWAY_ERROR_MARKERS: Tuple[str, ...] = (
+    "Status code: 502",
+    "Status code: 503",
+    "Status code: 504",
+)
+# ponytail: in-process lock guards concurrent failover probes; sufficient per bot process
+_FAILOVER_LOCK = threading.Lock()
+
 
 def _use_v2() -> bool:
-    return os.environ.get("THETADATA_USE_V3", "false").lower() == "false"
+    """Return True when ``THETADATA_USE_V3`` selects the V2 terminal."""
+    return os.environ.get("THETADATA_USE_V3", "false").strip().lower() == "false"
 
 
 def get_use_v2() -> bool:
+    """Return True when the active ThetaData terminal is V2."""
     return _use_v2()
+
+
+def get_theta_version() -> str:
+    """Return the active ThetaData terminal version for this process.
+
+    Returns:
+        ``"v2"`` when ``THETADATA_USE_V3`` is false/unset, otherwise ``"v3"``.
+    """
+    return "v2" if _use_v2() else "v3"
+
+
+def set_theta_version(version: str) -> str:
+    """Switch the active ThetaData terminal version in-process.
+
+    Updates ``os.environ["THETADATA_USE_V3"]`` immediately for all subsequent
+    switcher calls in the current process.
+
+    Args:
+        version: Target terminal version, ``"v2"`` or ``"v3"`` (case-insensitive).
+
+    Returns:
+        Normalized version string (``"v2"`` or ``"v3"``).
+
+    Raises:
+        ValueError: If ``version`` is not ``"v2"`` or ``"v3"``.
+    """
+    normalized = str(version).strip().lower()
+    if normalized not in _VALID_THETA_VERSIONS:
+        raise ValueError(
+            f"Invalid ThetaData version '{version}'; expected 'v2' or 'v3'."
+        )
+    os.environ["THETADATA_USE_V3"] = "false" if normalized == "v2" else "true"
+    return normalized
+
+
+def _auto_failover_enabled() -> bool:
+    """Return True unless ``THETADATA_AUTO_FAILOVER`` explicitly disables failover."""
+    return os.environ.get("THETADATA_AUTO_FAILOVER", "true").strip().lower() not in (
+        "false",
+        "0",
+        "no",
+        "off",
+    )
+
+
+def _is_terminal_down_error(exc: BaseException) -> bool:
+    """Return True when an exception indicates the active terminal is down or unreachable.
+
+    Ordinary data misses (472 ``ThetaDataNotFound``) and parameter errors (473)
+    return False so only real terminal outages trigger failover.
+
+    Args:
+        exc: Exception raised by a v2 or v3 ThetaData call.
+
+    Returns:
+        True for 474 disconnect, 571 server restart, connection/timeout errors,
+        or 502/503/504 gateway errors wrapped in ``ThetaDataUnknownError``.
+    """
+    if isinstance(exc, _TERMINAL_DOWN_EXCEPTIONS):
+        return True
+    if isinstance(exc, ThetaDataUnknownError):
+        msg = str(exc)
+        return any(marker in msg for marker in _GATEWAY_ERROR_MARKERS)
+    return False
+
+
+def _probe_terminal(use_v2: bool, *args: Any, **kwargs: Any) -> Any:
+    """Run the V2 or V3 proxy health check.
+
+    Args:
+        use_v2: True to ping V2, False to ping V3.
+        *args: Positional args forwarded to ``ping_proxy_v2`` / ``ping_proxy_v3``.
+        **kwargs: Keyword args forwarded to ``ping_proxy_v2`` / ``ping_proxy_v3``.
+
+    Returns:
+        ``PingProxyResult`` from the probed terminal.
+    """
+    if use_v2:
+        from .proxy import ping_proxy_v2
+
+        return ping_proxy_v2(*args, **kwargs)
+    from .proxy import ping_proxy_v3
+
+    return ping_proxy_v3(*args, **kwargs)
+
+
+def _try_failover(
+    failed_use_v2: bool,
+    reason: str,
+    *probe_args: Any,
+    **probe_kwargs: Any,
+) -> Tuple[bool, Optional[Any]]:
+    """Attempt to fail over to the alternate terminal after a terminal-down failure.
+
+    Serializes failover probes under ``_FAILOVER_LOCK`` so concurrent threads do
+    not stampede the alternate terminal or double-flip the toggle.
+
+    Args:
+        failed_use_v2: True if the failing call ran against V2, False if V3.
+        reason: Short description of the failure that triggered failover.
+        *probe_args: Optional positional args forwarded to the alternate ping.
+        **probe_kwargs: Optional keyword args forwarded to the alternate ping.
+
+    Returns:
+        Tuple ``(switched, alternate_ping_result)``. ``switched`` is True when
+        the process is now pointing at the alternate terminal (either flipped by
+        this call or already flipped by another thread). ``alternate_ping_result``
+        is the ``PingProxyResult`` when this call performed the probe, else None.
+    """
+    if not _auto_failover_enabled():
+        return False, None
+
+    failed_ver = "v2" if failed_use_v2 else "v3"
+    alt_use_v2 = not failed_use_v2
+    alt_ver = "v2" if alt_use_v2 else "v3"
+
+    with _FAILOVER_LOCK:
+        ## Another thread may already have flipped the active terminal while we waited
+        if _use_v2() != failed_use_v2:
+            return True, None
+
+        alt_res = _probe_terminal(alt_use_v2, *probe_args, **probe_kwargs)
+        alt_ok = bool(alt_res.ok) if hasattr(alt_res, "ok") else bool(alt_res)
+        if alt_ok:
+            set_theta_version(alt_ver)
+            logger.warning(
+                "ThetaData failover: %s failed (%s); %s probe healthy -> switched to %s",
+                failed_ver,
+                reason,
+                alt_ver,
+                alt_ver,
+            )
+            return True, alt_res
+
+        alt_msg = alt_res.message() if hasattr(alt_res, "message") else str(alt_res)
+        logger.warning(
+            "ThetaData failover aborted: %s failed (%s) and %s probe also failed (%s); keeping %s",
+            failed_ver,
+            reason,
+            alt_ver,
+            alt_msg,
+            failed_ver,
+        )
+        return False, alt_res
+
+
+def _dispatch(
+    func_name: str,
+    v2_call: Callable[[], Any],
+    v3_call: Callable[[], Any],
+) -> Any:
+    """Invoke the active v2/v3 implementation with single-shot failover on outage.
+
+    Args:
+        func_name: Public switcher function name for structured call logging.
+        v2_call: Zero-argument callable executing the V2 implementation.
+        v3_call: Zero-argument callable executing the V3 implementation.
+
+    Returns:
+        Raw result from the active (or failed-over) terminal implementation.
+    """
+    use_v2 = _use_v2()
+    _log_call(func_name, use_v2)
+    active_call = v2_call if use_v2 else v3_call
+    alt_call = v3_call if use_v2 else v2_call
+    try:
+        return active_call()
+    except Exception as exc:
+        ## Only terminal-down failures (474/571/502/connection) may trigger failover
+        if not _is_terminal_down_error(exc):
+            raise
+        switched, _ = _try_failover(use_v2, f"{func_name}: {type(exc).__name__}: {exc}")
+        if not switched:
+            raise
+        _log_call(func_name, not use_v2)
+        return alt_call()
 
 
 def _log_call(func_name: str, use_v2: bool) -> None:
@@ -158,8 +378,6 @@ def retrieve_quote_rt(
     pd.DataFrame
         DataFrame containing the realtime quote snapshot.
     """
-    use_v2 = _use_v2()
-    _log_call("retrieve_quote_rt", use_v2)
     params = {
         "symbol": symbol,
         "exp": exp,
@@ -174,15 +392,18 @@ def retrieve_quote_rt(
         "end_date": end_date,
         "opttick": opttick,
     }
-    if use_v2:
+
+    def _call_v2():
         from . import v2
 
-        res = v2.retrieve_quote_rt(**params, **kwargs)
-    else:
+        return v2.retrieve_quote_rt(**params, **kwargs)
+
+    def _call_v3():
         from .v3 import endpoints
 
-        res = endpoints._retrieve_quote_rt(**params, **kwargs)
+        return endpoints._retrieve_quote_rt(**params, **kwargs)
 
+    res = _dispatch("retrieve_quote_rt", _call_v2, _call_v3)
     return _apply_patches("retrieve_quote_rt", res, **params, **kwargs)
 
 
@@ -269,8 +490,6 @@ def retrieve_quote(
     Returns:
         pd.DataFrame: DataFrame containing the historical Quote data.
     """
-    use_v2 = _use_v2()
-    _log_call("retrieve_quote", use_v2)
     params = {
         "symbol": symbol,
         "end_date": end_date,
@@ -286,15 +505,18 @@ def retrieve_quote(
         "ohlc_format": ohlc_format,
         "opttick": opttick,
     }
-    if use_v2:
+
+    def _call_v2():
         from . import v2
 
-        res = v2.retrieve_quote(**params, **kwargs)
-    else:
+        return v2.retrieve_quote(**params, **kwargs)
+
+    def _call_v3():
         from .v3 import endpoints
 
-        res = endpoints._retrieve_quote(**params, **kwargs)
+        return endpoints._retrieve_quote(**params, **kwargs)
 
+    res = _dispatch("retrieve_quote", _call_v2, _call_v3)
     return _apply_patches("retrieve_quote", res, **params, **kwargs)
 
 
@@ -350,8 +572,6 @@ def retrieve_ohlc(
         For now, this function returns only the OHLC columns. If you need the quote columns,
         use retrieve_quote() instead which returns the full quote data including bid/ask.
     """
-    use_v2 = _use_v2()
-    _log_call("retrieve_ohlc", use_v2)
     params = {
         "symbol": symbol,
         "end_date": end_date,
@@ -365,32 +585,37 @@ def retrieve_ohlc(
         "interval": interval,
         "opttick": opttick,
     }
-    if use_v2:
+
+    def _call_v2():
         from . import v2
 
-        res = v2.retrieve_ohlc(**params, **kwargs)
-    else:
+        return v2.retrieve_ohlc(**params, **kwargs)
+
+    def _call_v3():
         from .v3 import endpoints
 
-        res = endpoints._retrieve_ohlc(**params, **kwargs)
+        return endpoints._retrieve_ohlc(**params, **kwargs)
 
+    res = _dispatch("retrieve_ohlc", _call_v2, _call_v3)
     res = _enforce_single_option_listed_coverage(res, kind="ohlc", **params)
     return _apply_patches("retrieve_ohlc", res, **params, **kwargs)
 
 
 def retrieve_option_ohlc(*args, **kwargs):
-    use_v2 = _use_v2()
-    _log_call("retrieve_option_ohlc", use_v2)
-    if use_v2:
+    """Retrieve historical option OHLC using V2 or V3 fallback."""
+
+    def _call_v2():
         from . import v2
 
-        res = v2.retrieve_option_ohlc(*args, **kwargs)
-    else:
+        return v2.retrieve_option_ohlc(*args, **kwargs)
+
+    def _call_v3():
         logger.warning("retrieve_option_ohlc is not available in V3; using retrieve_ohlc instead")
         from .v3 import endpoints
 
-        res = endpoints._retrieve_ohlc(*args, **kwargs)
+        return endpoints._retrieve_ohlc(*args, **kwargs)
 
+    res = _dispatch("retrieve_option_ohlc", _call_v2, _call_v3)
     return _apply_patches("retrieve_option_ohlc", res, *args, **kwargs)
 
 
@@ -426,8 +651,6 @@ def retrieve_eod_ohlc(
     Returns:
         pd.DataFrame: DataFrame containing the EOD OHLC data.
     """
-    use_v2 = _use_v2()
-    _log_call("retrieve_eod_ohlc", use_v2)
     params = {
         "symbol": symbol,
         "end_date": end_date,
@@ -440,15 +663,18 @@ def retrieve_eod_ohlc(
         "proxy": proxy,
         "opttick": opttick,
     }
-    if use_v2:
+
+    def _call_v2():
         from . import v2
 
-        res = v2.retrieve_eod_ohlc(**params, **kwargs)
-    else:
+        return v2.retrieve_eod_ohlc(**params, **kwargs)
+
+    def _call_v3():
         from .v3 import endpoints
 
-        res = endpoints._retrieve_eod_ohlc(**params, **kwargs)
+        return endpoints._retrieve_eod_ohlc(**params, **kwargs)
 
+    res = _dispatch("retrieve_eod_ohlc", _call_v2, _call_v3)
     res = _enforce_single_option_listed_coverage(res, kind="eod", **params)
     return _apply_patches("retrieve_eod_ohlc", res, **params, **kwargs)
 
@@ -484,8 +710,6 @@ def retrieve_bulk_eod(
     Returns:
         pd.DataFrame: DataFrame containing the bulk EOD OHLC data.
     """
-    use_v2 = _use_v2()
-    _log_call("retrieve_bulk_eod", use_v2)
     params = {
         "symbol": symbol,
         "start_date": start_date,
@@ -496,15 +720,18 @@ def retrieve_bulk_eod(
         "strike": strike,
         "right": right,
     }
-    if use_v2:
+
+    def _call_v2():
         from . import v2
 
-        res = v2.retrieve_bulk_eod(**params, **kwargs)
-    else:
+        return v2.retrieve_bulk_eod(**params, **kwargs)
+
+    def _call_v3():
         from .v3 import endpoints
 
-        res = endpoints._retrieve_bulk_eod(**params, **kwargs)
+        return endpoints._retrieve_bulk_eod(**params, **kwargs)
 
+    res = _dispatch("retrieve_bulk_eod", _call_v2, _call_v3)
     return _apply_patches("retrieve_bulk_eod", res, **params, **kwargs)
 
 
@@ -555,8 +782,6 @@ def retrieve_openInterest(
     pd.DataFrame
         DataFrame containing the open interest data with Datetime as a column.
     """
-    use_v2 = _use_v2()
-    _log_call("retrieve_openInterest", use_v2)
     params = {
         "symbol": symbol,
         "end_date": end_date,
@@ -569,15 +794,18 @@ def retrieve_openInterest(
         "at_date": at_date,
         "opttick": opttick,
     }
-    if use_v2:
+
+    def _call_v2():
         from . import v2
 
-        res = v2.retrieve_openInterest(**params, **kwargs)
-    else:
+        return v2.retrieve_openInterest(**params, **kwargs)
+
+    def _call_v3():
         from .v3 import endpoints
 
-        res = endpoints._retrieve_openInterest(**params, **kwargs)
+        return endpoints._retrieve_openInterest(**params, **kwargs)
 
+    res = _dispatch("retrieve_openInterest", _call_v2, _call_v3)
     return _apply_patches("retrieve_openInterest", res, **params, **kwargs)
 
 
@@ -628,8 +856,6 @@ def retrieve_bulk_open_interest(
     pd.DataFrame
         DataFrame containing the bulk open interest data.
     """
-    use_v2 = _use_v2()
-    _log_call("retrieve_bulk_open_interest", use_v2)
     params = {
         "symbol": symbol,
         "exp": exp,
@@ -641,15 +867,18 @@ def retrieve_bulk_open_interest(
         "strike": strike,
         "at_date": at_date,
     }
-    if use_v2:
+
+    def _call_v2():
         from . import v2
 
-        res = v2.retrieve_bulk_open_interest(**params, **kwargs)
-    else:
+        return v2.retrieve_bulk_open_interest(**params, **kwargs)
+
+    def _call_v3():
         from .v3 import endpoints
 
-        res = endpoints._retrieve_bulk_open_interest(**params, **kwargs)
+        return endpoints._retrieve_bulk_open_interest(**params, **kwargs)
 
+    res = _dispatch("retrieve_bulk_open_interest", _call_v2, _call_v3)
     return _apply_patches("retrieve_bulk_open_interest", res, **params, **kwargs)
 
 
@@ -698,8 +927,6 @@ def retrieve_chain_bulk(
     pd.DataFrame
         DataFrame containing the bulk option chain data.
     """
-    use_v2 = _use_v2()
-    _log_call("retrieve_chain_bulk", use_v2)
     params = {
         "symbol": symbol,
         "exp": exp,
@@ -713,15 +940,18 @@ def retrieve_chain_bulk(
         "start_date": start_date,
         "end_date": end_date,
     }
-    if use_v2:
+
+    def _call_v2():
         from . import v2
 
-        res = v2.retrieve_chain_bulk(**params, **kwargs)
-    else:
+        return v2.retrieve_chain_bulk(**params, **kwargs)
+
+    def _call_v3():
         from .v3 import endpoints
 
-        res = endpoints._retrieve_chain_bulk(**params, **kwargs)
+        return endpoints._retrieve_chain_bulk(**params, **kwargs)
 
+    res = _dispatch("retrieve_chain_bulk", _call_v2, _call_v3)
     return _apply_patches("retrieve_chain_bulk", res, **params, **kwargs)
 
 
@@ -741,23 +971,24 @@ def list_contracts(symbol: str, date: str = None, print_url: bool = False, proxy
         pd.DataFrame: DataFrame containing the option contracts.
 
     """
-    use_v2 = _use_v2()
-    _log_call("list_contracts", use_v2)
     params = {
         "symbol": symbol,
         "date": date,
         "print_url": print_url,
         "proxy": proxy,
     }
-    if use_v2:
+
+    def _call_v2():
         from . import v2
 
-        res = v2.list_contracts(**params, **kwargs)
-    else:
+        return v2.list_contracts(**params, **kwargs)
+
+    def _call_v3():
         from .v3 import endpoints
 
-        res = endpoints._list_contracts(**params, **kwargs)
+        return endpoints._list_contracts(**params, **kwargs)
 
+    res = _dispatch("list_contracts", _call_v2, _call_v3)
     return _apply_patches("list_contracts", res, **params, **kwargs)
 
 
@@ -791,8 +1022,6 @@ def list_dates(
     pd.DataFrame
         DataFrame containing the list of available dates.
     """
-    use_v2 = _use_v2()
-    _log_call("list_dates", use_v2)
     params = {
         "symbol": symbol,
         "exp": exp,
@@ -801,29 +1030,47 @@ def list_dates(
         "opttick": opttick,
         "print_url": print_url,
     }
-    if use_v2:
+
+    def _call_v2():
         from . import v2
 
-        res = v2.list_dates(**params, **kwargs)
-    else:
+        return v2.list_dates(**params, **kwargs)
+
+    def _call_v3():
         from .v3 import endpoints
 
-        res = endpoints._list_dates(**params, **kwargs)
+        return endpoints._list_dates(**params, **kwargs)
+
+    res = _dispatch("list_dates", _call_v2, _call_v3)
     return _apply_patches("list_dates", res, **params, **kwargs)
 
 
-def ping_proxy(*args, detail: bool = False, **kwargs):
-    """Health-check proxy POST wrapper and Theta status_code (200 required)."""
+def ping_proxy(*args: Any, detail: bool = False, **kwargs: Any) -> Any:
+    """Health-check active terminal via proxy and fail over if alternate is healthy.
+
+    Pings the currently active terminal (v2 or v3). If that check fails and
+    ``THETADATA_AUTO_FAILOVER`` is enabled, probes the alternate terminal once;
+    when the alternate returns HTTP 200, flips ``THETADATA_USE_V3`` in-process
+    and returns the healthy alternate result.
+
+    Args:
+        *args: Positional arguments forwarded to ``ping_proxy_v2`` / ``ping_proxy_v3``.
+        detail: When True, return the full ``PingProxyResult``; else return ``bool``.
+        **kwargs: Keyword arguments forwarded to ``ping_proxy_v2`` / ``ping_proxy_v3``.
+
+    Returns:
+        ``PingProxyResult`` when ``detail=True``, otherwise ``bool``.
+    """
     use_v2 = _use_v2()
     _log_call("ping_proxy", use_v2)
-    if use_v2:
-        from .proxy import ping_proxy_v2
-
-        res = ping_proxy_v2(*args, **kwargs)
-    else:
-        from .proxy import ping_proxy_v3
-
-        res = ping_proxy_v3(*args, **kwargs)
+    res = _probe_terminal(use_v2, *args, **kwargs)
+    is_ok = bool(res.ok) if hasattr(res, "ok") else bool(res)
+    if not is_ok:
+        reason = res.message() if hasattr(res, "message") else str(res)
+        switched, alt_res = _try_failover(use_v2, f"ping_proxy: {reason}", *args, **kwargs)
+        if switched:
+            ## If another thread already flipped versions, probe the newly active terminal
+            res = alt_res if alt_res is not None else _probe_terminal(not use_v2, *args, **kwargs)
 
     res = _apply_patches("ping_proxy", res, *args, **kwargs)
     if detail:
@@ -972,6 +1219,8 @@ __all__ = [
     "list_contracts",
     "list_dates",
     "ping_proxy",
+    "get_theta_version",
+    "set_theta_version",
     "set_use_proxy",
     "get_proxy_url",
     "resample",
