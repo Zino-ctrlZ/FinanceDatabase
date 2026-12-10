@@ -20,11 +20,12 @@ Processing Flow:
        ``THETADATA_AUTO_FAILOVER`` is enabled, probe the alternate terminal once.
     4. If the alternate terminal responds healthy (HTTP 200), flip
        ``THETADATA_USE_V3`` in-process and retry the call once.
-    5. If both terminals are down, leave ``THETADATA_USE_V3`` unchanged and
-       surface the original error.
+    5. If both terminals are down, leave ``THETADATA_USE_V3`` unchanged,
+       start one background path probe, and surface the original error.
 """
 
 import os
+import subprocess
 import threading
 from typing import Any, Callable, Optional, Tuple
 
@@ -66,6 +67,12 @@ _GATEWAY_ERROR_MARKERS: Tuple[str, ...] = (
 )
 # ponytail: in-process lock guards concurrent failover probes; sufficient per bot process
 _FAILOVER_LOCK = threading.Lock()
+# ponytail: one flag per process. The other bot is gated by network_probe.sh
+# --once-window. A restarted process can probe again after that window.
+# Audit 2026-12-09 section 4.
+_PATH_PROBE_STARTED = False
+_PATH_PROBE_WARNED = False
+_DEFAULT_PATH_PROBE = "/Users/macmini/dev/ops/scripts/network_probe.sh"
 
 
 def _use_v2() -> bool:
@@ -162,6 +169,48 @@ def _probe_terminal(use_v2: bool, *args: Any, **kwargs: Any) -> Any:
     return ping_proxy_v3(*args, **kwargs)
 
 
+def _spawn_path_probe() -> None:
+    """Start one background path probe. Never raises and never waits.
+
+    Empty ``THETADATA_NETWORK_PROBE`` disables the spawn. Unset uses the ops
+    script. A missing script logs once and leaves the ping result unchanged.
+    """
+    global _PATH_PROBE_STARTED, _PATH_PROBE_WARNED
+    if _PATH_PROBE_STARTED:
+        return
+    cmd = os.environ.get("THETADATA_NETWORK_PROBE", _DEFAULT_PATH_PROBE)
+    if cmd == "":
+        _PATH_PROBE_STARTED = True
+        return
+    if not os.path.isfile(cmd):
+        if not _PATH_PROBE_WARNED:
+            logger.warning("ThetaData path probe skipped: script missing at %s", cmd)
+            _PATH_PROBE_WARNED = True
+        return
+    try:
+        subprocess.Popen(
+            [
+                cmd,
+                "--port",
+                "443",
+                "--control",
+                "1.1.1.1",
+                "--once-window",
+                "900",
+                "nexus-api.thetadata.us",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        if not _PATH_PROBE_WARNED:
+            logger.warning("ThetaData path probe failed to start: %s", exc)
+            _PATH_PROBE_WARNED = True
+        return
+    _PATH_PROBE_STARTED = True
+
+
 def _try_failover(
     failed_use_v2: bool,
     reason: str,
@@ -191,6 +240,7 @@ def _try_failover(
     failed_ver = "v2" if failed_use_v2 else "v3"
     alt_use_v2 = not failed_use_v2
     alt_ver = "v2" if alt_use_v2 else "v3"
+    alt_res: Optional[Any] = None
 
     with _FAILOVER_LOCK:
         ## Another thread may already have flipped the active terminal while we waited
@@ -219,7 +269,10 @@ def _try_failover(
             alt_msg,
             failed_ver,
         )
-        return False, alt_res
+
+    ## Outside the lock so a traceroute cannot stall the next failover.
+    _spawn_path_probe()
+    return False, alt_res
 
 
 def _dispatch(

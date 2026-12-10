@@ -67,9 +67,16 @@ def _make_ping_result(
 
 @pytest.fixture(autouse=True)
 def _reset_theta_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ensure every test starts from deterministic v2 default with failover enabled."""
+    """Ensure every test starts from deterministic v2 default with failover enabled.
+
+    An empty ``THETADATA_NETWORK_PROBE`` disables the background path probe so
+    existing failover tests cannot launch ``network_probe.sh``.
+    """
     monkeypatch.delenv("THETADATA_USE_V3", raising=False)
     monkeypatch.delenv("THETADATA_AUTO_FAILOVER", raising=False)
+    monkeypatch.setenv("THETADATA_NETWORK_PROBE", "")
+    switcher._PATH_PROBE_STARTED = False
+    switcher._PATH_PROBE_WARNED = False
 
 
 def test_get_and_set_theta_version(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -313,3 +320,130 @@ def test_retrieve_bulk_quote_rt_does_not_fail_back_to_v2(
     with pytest.raises(ThetaDataDisconnected):
         switcher.retrieve_bulk_quote_rt(symbol="AAPL")
     assert get_theta_version() == "v3"
+
+
+class _ProbeProcess:
+    """Stand-in for ``Popen``. Waiting would mean the ping blocked on traceroute."""
+
+    def wait(self, timeout: Optional[float] = None) -> int:
+        raise AssertionError("path probe must not be waited on")
+
+    def communicate(self, *args, **kwargs):
+        raise AssertionError("path probe must not be waited on")
+
+
+def _both_terminals_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force v2 and v3 health checks to fail."""
+    monkeypatch.setattr(
+        theta_proxy,
+        "ping_proxy_v2",
+        lambda *a, **k: _make_ping_result(ok=False, theta_status_code=474, error="v2 474"),
+    )
+    monkeypatch.setattr(
+        theta_proxy,
+        "ping_proxy_v3",
+        lambda *a, **k: _make_ping_result(
+            ok=False,
+            theta_status_code=503,
+            theta_url="http://127.0.0.1:25503/v3/stock/list/symbols",
+            error="v3 503",
+        ),
+    )
+
+
+def test_both_down_spawns_path_probe_once_without_waiting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Both-down forks the probe once and returns the original ping failure."""
+    script = tmp_path / "network_probe.sh"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("THETADATA_NETWORK_PROBE", str(script))
+    calls = []
+
+    def _popen(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return _ProbeProcess()
+
+    monkeypatch.setattr(switcher.subprocess, "Popen", _popen)
+    _both_terminals_down(monkeypatch)
+
+    res = ping_proxy(detail=True)
+    assert res.ok is False
+    assert res.error == "v2 474"
+    assert get_theta_version() == "v2"
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert cmd[0] == str(script)
+    assert "--once-window" in cmd and "900" in cmd
+    assert "nexus-api.thetadata.us" in cmd
+    assert kwargs["start_new_session"] is True
+
+    ping_proxy(detail=True)
+    assert len(calls) == 1
+
+
+def test_healthy_failover_does_not_spawn_path_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A healthy alternate terminal is a failover, not a path outage."""
+    script = tmp_path / "network_probe.sh"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("THETADATA_NETWORK_PROBE", str(script))
+
+    def _popen(*args, **kwargs):
+        raise AssertionError("spawned")
+
+    monkeypatch.setattr(switcher.subprocess, "Popen", _popen)
+    monkeypatch.setattr(
+        theta_proxy,
+        "ping_proxy_v2",
+        lambda *a, **k: _make_ping_result(ok=False, theta_status_code=474, error="v2 474"),
+    )
+    monkeypatch.setattr(
+        theta_proxy,
+        "ping_proxy_v3",
+        lambda *a, **k: _make_ping_result(ok=True, theta_status_code=200),
+    )
+
+    assert ping_proxy() is True
+    assert get_theta_version() == "v3"
+
+
+def test_failover_opt_out_does_not_spawn_path_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Disabled failover never reaches the both-down branch."""
+    script = tmp_path / "network_probe.sh"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("THETADATA_NETWORK_PROBE", str(script))
+    monkeypatch.setenv("THETADATA_AUTO_FAILOVER", "false")
+
+    def _popen(*args, **kwargs):
+        raise AssertionError("spawned")
+
+    monkeypatch.setattr(switcher.subprocess, "Popen", _popen)
+    _both_terminals_down(monkeypatch)
+
+    assert ping_proxy() is False
+    assert get_theta_version() == "v2"
+
+
+def test_missing_probe_script_keeps_ping_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing script logs once and still returns the original terminal failure."""
+    monkeypatch.setenv("THETADATA_NETWORK_PROBE", "/no/such/network_probe.sh")
+    notes: list = []
+
+    def _warning(msg, *args, **kwargs):
+        notes.append(msg % args if args else str(msg))
+
+    monkeypatch.setattr(switcher.logger, "warning", _warning)
+    _both_terminals_down(monkeypatch)
+
+    first = ping_proxy(detail=True)
+    second = ping_proxy(detail=True)
+
+    assert first.ok is False and first.error == "v2 474"
+    assert second.ok is False
+    assert sum("script missing" in note for note in notes) == 1
