@@ -1,21 +1,8 @@
-"""Clone and sync MySQL schemas for test and dry-run environments.
+"""
+Schema cloning functions for creating test database environments.
 
-Dry-run and environment create call ``mysqldump`` and ``mysql`` with the
-application user from ``MYSQL_USER`` / ``MYSQL_PWD``. Those clients also
-read ``~/.my.cnf``. A ``[client]`` password in that file overrides
-``MYSQL_PWD`` while ``--user`` on the command line still wins, so clone
-authenticates as the app user with the wrong password and fails with
-error 1045. CLI calls here pass ``--no-defaults`` first.
-
-Core Functions:
-    clone_database_schema: Dump a schema and restore it under a new name.
-    delete_database: Drop one schema through the mysql client.
-    create_test_environment: Provision a suffixed environment from a source.
-
-Risk/Assumptions:
-    ``--no-defaults`` skips ``/usr/local/etc/my.cnf`` as well as ``~/.my.cnf``.
-    Server settings live under ``[mysqld]`` and are not required by the client.
-    The password stays in ``MYSQL_PWD``, not on the process command line.
+This module provides functions to clone database schemas from production
+to test environments using mysqldump and mysql restore.
 """
 
 import argparse
