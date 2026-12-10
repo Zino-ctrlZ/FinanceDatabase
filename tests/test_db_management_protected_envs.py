@@ -1,6 +1,11 @@
-"""Unit tests for DB_PROTECTED_ENVIRONMENTS and delete/list guards."""
+"""Unit tests for protected environments and MySQL CLI auth.
+
+Covers ``DB_PROTECTED_ENVIRONMENTS`` parsing, list and delete guards, and the
+``--no-defaults`` prefix that keeps ``~/.my.cnf`` from overriding ``MYSQL_PWD``.
+"""
 
 import importlib.util
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -175,3 +180,42 @@ def test_list_environments_exclude_prod_false_keeps_protected(db_management, mon
                 "scratch",
                 "test-mean-reversion",
             ]
+
+
+def test_mysql_cli_auth_uses_app_password_not_inherited(db_management, monkeypatch):
+    """App MYSQL_PWD wins, and an empty app password does not keep a parent value."""
+    monkeypatch.setenv("MYSQL_PWD", "inherited")
+    db_management.sql_pw = "app-secret"
+    env, prefix = db_management._mysql_cli_auth()
+    assert prefix == ["--no-defaults"]
+    assert env["MYSQL_PWD"] == "app-secret"
+
+    db_management.sql_pw = None
+    env, prefix = db_management._mysql_cli_auth()
+    assert prefix == ["--no-defaults"]
+    assert "MYSQL_PWD" not in env
+
+
+def test_clone_database_schema_passes_no_defaults_first(db_management, monkeypatch):
+    """Clone argv starts with --no-defaults and never places the password on the command line."""
+    db_management.sql_pw = "app-secret"
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((list(cmd), kwargs.get("env") or {}))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="CREATE DATABASE `src`;\nUSE `src`;\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(db_management.subprocess, "run", fake_run)
+    monkeypatch.setattr(db_management, "_resolve_mysql_client_bin", lambda client: f"/bin/{client}")
+    db_management.clone_database_schema("src", "dst", schema_only=True)
+
+    assert len(calls) == 3
+    for cmd, env in calls:
+        assert cmd[1] == "--no-defaults"
+        assert "app-secret" not in cmd
+        assert env["MYSQL_PWD"] == "app-secret"
