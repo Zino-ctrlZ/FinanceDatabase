@@ -1,7 +1,7 @@
 """Unit tests for protected environments and MySQL CLI auth.
 
 Covers ``DB_PROTECTED_ENVIRONMENTS`` parsing, list and delete guards, and the
-``--no-defaults`` prefix that keeps ``~/.my.cnf`` from overriding ``MYSQL_PWD``.
+``_mysql_cli_connection_prefix`` (``--no-defaults`` plus host, port, user).
 """
 
 import importlib.util
@@ -182,23 +182,34 @@ def test_list_environments_exclude_prod_false_keeps_protected(db_management, mon
             ]
 
 
-def test_mysql_cli_auth_uses_app_password_not_inherited(db_management, monkeypatch):
+def test_mysql_cli_connection_prefix_uses_app_password_not_inherited(db_management, monkeypatch):
     """App MYSQL_PWD wins, and an empty app password does not keep a parent value."""
     monkeypatch.setenv("MYSQL_PWD", "inherited")
     db_management.sql_pw = "app-secret"
-    env, prefix = db_management._mysql_cli_auth()
-    assert prefix == ["--no-defaults"]
+    env, prefix = db_management._mysql_cli_connection_prefix()
+    assert prefix == [
+        "--no-defaults",
+        "--host=localhost",
+        "--port=3306",
+        "--user=user",
+    ]
     assert env["MYSQL_PWD"] == "app-secret"
 
     db_management.sql_pw = None
-    env, prefix = db_management._mysql_cli_auth()
-    assert prefix == ["--no-defaults"]
+    env, prefix = db_management._mysql_cli_connection_prefix()
+    assert prefix[0] == "--no-defaults"
     assert "MYSQL_PWD" not in env
 
 
-def test_clone_database_schema_passes_no_defaults_first(db_management, monkeypatch):
-    """Clone argv starts with --no-defaults and never places the password on the command line."""
+def test_clone_database_schema_passes_connection_prefix(db_management, monkeypatch):
+    """Clone argv shares connection prefix and never places the password on the command line."""
     db_management.sql_pw = "app-secret"
+    expected_conn = [
+        "--no-defaults",
+        "--host=localhost",
+        "--port=3306",
+        "--user=user",
+    ]
     calls: list[tuple[list[str], dict[str, str]]] = []
 
     def fake_run(cmd, **kwargs):
@@ -216,6 +227,6 @@ def test_clone_database_schema_passes_no_defaults_first(db_management, monkeypat
 
     assert len(calls) == 3
     for cmd, env in calls:
-        assert cmd[1] == "--no-defaults"
+        assert cmd[1:5] == expected_conn
         assert "app-secret" not in cmd
         assert env["MYSQL_PWD"] == "app-secret"
