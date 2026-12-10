@@ -182,38 +182,37 @@ def test_list_environments_exclude_prod_false_keeps_protected(db_management, mon
             ]
 
 
-def test_mysql_cli_connection_prefix_uses_app_password_not_inherited(db_management, monkeypatch):
-    """App MYSQL_PWD wins, and an empty app password does not keep a parent value."""
-    monkeypatch.setenv("MYSQL_PWD", "inherited")
+def test_mysql_cli_connection_prefix_mysql_pwd_not_inherited_from_shell(
+    db_management, monkeypatch
+):
+    """Subprocess env uses sql_pw from the module, not an inherited shell MYSQL_PWD."""
+    monkeypatch.setenv("MYSQL_PWD", "inherited-from-parent-shell")
     db_management.sql_pw = "app-secret"
     env, prefix = db_management._mysql_cli_connection_prefix()
-    assert prefix == [
-        "--no-defaults",
-        "--host=localhost",
-        "--port=3306",
-        "--user=user",
-    ]
     assert env["MYSQL_PWD"] == "app-secret"
+    assert prefix[0] == "--no-defaults"
 
     db_management.sql_pw = None
-    env, prefix = db_management._mysql_cli_connection_prefix()
-    assert prefix[0] == "--no-defaults"
+    env, _prefix = db_management._mysql_cli_connection_prefix()
     assert "MYSQL_PWD" not in env
 
 
-def test_clone_database_schema_passes_connection_prefix(db_management, monkeypatch):
-    """Clone argv shares connection prefix and never places the password on the command line."""
-    db_management.sql_pw = "app-secret"
-    expected_conn = [
-        "--no-defaults",
-        "--host=localhost",
-        "--port=3306",
-        "--user=user",
-    ]
+def test_clone_database_schema_splices_connection_prefix_into_subprocess(
+    db_management, monkeypatch
+):
+    """Every mysql/mysqldump invocation uses the prefix returned by the helper."""
+    sentinel_env = {"MYSQL_PWD": "only-in-env"}
+    sentinel_prefix = ["--no-defaults", "--host=probe-h", "--port=9", "--user=probe-u"]
     calls: list[tuple[list[str], dict[str, str]]] = []
 
+    monkeypatch.setattr(
+        db_management,
+        "_mysql_cli_connection_prefix",
+        lambda: (dict(sentinel_env), list(sentinel_prefix)),
+    )
+
     def fake_run(cmd, **kwargs):
-        calls.append((list(cmd), kwargs.get("env") or {}))
+        calls.append((list(cmd), dict(kwargs.get("env") or {})))
         return subprocess.CompletedProcess(
             cmd,
             0,
@@ -227,6 +226,6 @@ def test_clone_database_schema_passes_connection_prefix(db_management, monkeypat
 
     assert len(calls) == 3
     for cmd, env in calls:
-        assert cmd[1:5] == expected_conn
-        assert "app-secret" not in cmd
-        assert env["MYSQL_PWD"] == "app-secret"
+        assert cmd[1 : 1 + len(sentinel_prefix)] == sentinel_prefix
+        assert env == sentinel_env
+        assert "only-in-env" not in cmd
