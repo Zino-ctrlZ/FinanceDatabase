@@ -346,6 +346,41 @@ def _resolve_mysql_client_bin(client: str) -> str:
     )
 
 
+def _mysql_cli_connection_prefix() -> tuple[dict[str, str], list[str]]:
+    """Build subprocess env and shared mysql/mysqldump connection argv.
+
+    Option files are applied after environment variables. A ``[client]``
+    password in ``~/.my.cnf`` therefore replaces ``MYSQL_PWD``, while an
+    explicit ``--user`` still selects ``MYSQL_USER``. Dry-run clone then
+    fails with error 1045 even though the Python connector connects cleanly.
+    ``--no-defaults`` must be the first client argument so the app password
+    in ``MYSQL_PWD`` is the one that is used.
+
+    Uses module-level ``sql_host``, ``sql_port``, and ``sql_user`` from
+    SQLHelpers. Callers must validate those are set before invoking.
+
+    Returns:
+        A copied environment and argv prefix
+        ``["--no-defaults", "--host=...", "--port=...", "--user=..."]``.
+        ``MYSQL_PWD`` is set from ``sql_pw`` when present, and removed when
+        the app password is empty so a parent shell value is not reused.
+    """
+    env = os.environ.copy()
+    ## Drop or replace any inherited MYSQL_PWD. The parent shell may carry
+    ## a different password than the one SQLHelpers loaded for this process.
+    if sql_pw:
+        env["MYSQL_PWD"] = str(sql_pw)
+    else:
+        env.pop("MYSQL_PWD", None)
+    conn_prefix = [
+        "--no-defaults",
+        f"--host={sql_host}",
+        f"--port={sql_port}",
+        f"--user={sql_user}",
+    ]
+    return env, conn_prefix
+
+
 def clone_database_schema(
     source_db: str,
     target_db: str,
@@ -366,6 +401,7 @@ def clone_database_schema(
       - Does NOT drop the source DB.
       - Dumps with `--set-gtid-purged=OFF` so restore onto the same GTID-enabled
         server does not SET GTID_PURGED (ERROR 3546 overlap with GTID_EXECUTED).
+      - Passes ``--no-defaults`` so ``~/.my.cnf`` cannot override ``MYSQL_PWD``.
 
     Args:
         source_db: Source database name to clone from
@@ -395,10 +431,9 @@ def clone_database_schema(
         if illegal.search(source_db) or illegal.search(target_db):
             raise ValueError("Database names may not contain spaces, backticks, or semicolons.")
 
-        env = os.environ.copy()
-        # Avoid putting password into process args (visible in process list).
-        if sql_pw:
-            env["MYSQL_PWD"] = str(sql_pw)
+        ## Password stays in the environment; conn_prefix skips ~/.my.cnf and
+        ## pins host, port, and user for every mysql / mysqldump subprocess.
+        env, conn_prefix = _mysql_cli_connection_prefix()
 
         extra_mysqldump_args = extra_mysqldump_args or []
 
@@ -409,9 +444,7 @@ def clone_database_schema(
         # 1) Dump (schema-only by default). Use --databases to include CREATE DATABASE + USE.
         dump_cmd = [
             mysqldump_bin,
-            f"--host={sql_host}",
-            f"--port={sql_port}",
-            f"--user={sql_user}",
+            *conn_prefix,
             "--databases",
             source_db,
             "--single-transaction",
@@ -467,14 +500,7 @@ def clone_database_schema(
         # 3) Ensure the target DB exists (even if the rewritten dump creates it, this makes failures clearer).
         create_db_sql = f"CREATE DATABASE IF NOT EXISTS `{target_db}`;"
         subprocess.run(
-            [
-                mysql_bin,
-                f"--host={sql_host}",
-                f"--port={sql_port}",
-                f"--user={sql_user}",
-                "-e",
-                create_db_sql,
-            ],
+            [mysql_bin, *conn_prefix, "-e", create_db_sql],
             check=True,
             env=env,
         )
@@ -489,9 +515,7 @@ def clone_database_schema(
             subprocess.run(
                 [
                     mysql_bin,
-                    f"--host={sql_host}",
-                    f"--port={sql_port}",
-                    f"--user={sql_user}",
+                    *conn_prefix,
                     # no db arg here: the dump includes USE `target_db`;
                 ],
                 stdin=f,
@@ -500,7 +524,7 @@ def clone_database_schema(
                 text=True,
             )
     except subprocess.CalledProcessError as e:
-        error_msg = f"mysql restore failed with exit code {e.returncode}"
+        error_msg = f"MySQL client command failed with exit code {e.returncode}"
         if e.stderr:
             error_msg += f"\nmysql error: {e.stderr}"
         raise RuntimeError(error_msg) from e
@@ -552,6 +576,9 @@ def delete_database(database_name: str) -> None:
     """
     Drop a single MySQL database using mysql command-line tool.
 
+    Uses ``--no-defaults`` so a ``[client]`` password in ``~/.my.cnf`` cannot
+    override ``MYSQL_PWD``.
+
     Args:
         database_name: Name of the database to delete
 
@@ -579,24 +606,15 @@ def delete_database(database_name: str) -> None:
     if illegal.search(database_name):
         raise ValueError("Database names may not contain spaces, backticks, or semicolons.")
 
-    env = os.environ.copy()
-    # Avoid putting password into process args (visible in process list).
-    if sql_pw:
-        env["MYSQL_PWD"] = str(sql_pw)
+    ## Same option-file trap as clone: ~/.my.cnf must not supply the password.
+    env, conn_prefix = _mysql_cli_connection_prefix()
 
     mysql_bin = _resolve_mysql_client_bin("mysql")
 
     # First, check if database exists
     check_db_sql = f"SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = '{database_name}';"
     check_result = subprocess.run(
-        [
-            mysql_bin,
-            f"--host={sql_host}",
-            f"--port={sql_port}",
-            f"--user={sql_user}",
-            "-e",
-            check_db_sql,
-        ],
+        [mysql_bin, *conn_prefix, "-e", check_db_sql],
         check=True,
         env=env,
         capture_output=True,
@@ -612,14 +630,7 @@ def delete_database(database_name: str) -> None:
     drop_sql = f"DROP DATABASE IF EXISTS `{database_name}`;"
     try:
         subprocess.run(
-            [
-                mysql_bin,
-                f"--host={sql_host}",
-                f"--port={sql_port}",
-                f"--user={sql_user}",
-                "-e",
-                drop_sql,
-            ],
+            [mysql_bin, *conn_prefix, "-e", drop_sql],
             check=True,
             env=env,
             capture_output=True,
@@ -635,14 +646,7 @@ def delete_database(database_name: str) -> None:
 
     # Verify database was actually deleted
     verify_result = subprocess.run(
-        [
-            mysql_bin,
-            f"--host={sql_host}",
-            f"--port={sql_port}",
-            f"--user={sql_user}",
-            "-e",
-            check_db_sql,
-        ],
+        [mysql_bin, *conn_prefix, "-e", check_db_sql],
         check=True,
         env=env,
         capture_output=True,

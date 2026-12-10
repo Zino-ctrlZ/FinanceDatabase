@@ -1,6 +1,11 @@
-"""Unit tests for DB_PROTECTED_ENVIRONMENTS and delete/list guards."""
+"""Unit tests for protected environments and MySQL CLI auth.
+
+Covers ``DB_PROTECTED_ENVIRONMENTS`` parsing, list and delete guards, and the
+``_mysql_cli_connection_prefix`` (``--no-defaults`` plus host, port, user).
+"""
 
 import importlib.util
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -175,3 +180,52 @@ def test_list_environments_exclude_prod_false_keeps_protected(db_management, mon
                 "scratch",
                 "test-mean-reversion",
             ]
+
+
+def test_mysql_cli_connection_prefix_mysql_pwd_not_inherited_from_shell(
+    db_management, monkeypatch
+):
+    """Subprocess env uses sql_pw from the module, not an inherited shell MYSQL_PWD."""
+    monkeypatch.setenv("MYSQL_PWD", "inherited-from-parent-shell")
+    db_management.sql_pw = "app-secret"
+    env, prefix = db_management._mysql_cli_connection_prefix()
+    assert env["MYSQL_PWD"] == "app-secret"
+    assert prefix[0] == "--no-defaults"
+
+    db_management.sql_pw = None
+    env, _prefix = db_management._mysql_cli_connection_prefix()
+    assert "MYSQL_PWD" not in env
+
+
+def test_clone_database_schema_splices_connection_prefix_into_subprocess(
+    db_management, monkeypatch
+):
+    """Every mysql/mysqldump invocation uses the prefix returned by the helper."""
+    sentinel_env = {"MYSQL_PWD": "only-in-env"}
+    sentinel_prefix = ["--no-defaults", "--host=probe-h", "--port=9", "--user=probe-u"]
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    monkeypatch.setattr(
+        db_management,
+        "_mysql_cli_connection_prefix",
+        lambda: (dict(sentinel_env), list(sentinel_prefix)),
+    )
+
+    def fake_run(cmd, **kwargs):
+        calls.append((list(cmd), dict(kwargs.get("env") or {})))
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="CREATE DATABASE `src`;\nUSE `src`;\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(db_management.subprocess, "run", fake_run)
+    monkeypatch.setattr(db_management, "_resolve_mysql_client_bin", lambda client: f"/bin/{client}")
+    db_management.clone_database_schema("src", "dst", schema_only=True)
+
+    assert len(calls) == 3
+    for cmd, env in calls:
+        assert cmd[1 : 1 + len(sentinel_prefix)] == sentinel_prefix
+        assert env == sentinel_env
+        assert "only-in-env" not in cmd
