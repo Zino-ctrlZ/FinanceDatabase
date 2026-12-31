@@ -1,0 +1,55 @@
+---
+description: Ask before non-trivial coding edits whether to add inline leaf comments, write hierarchical Leaf markers on large or growing blocks, and ask whether to clean them up after coding
+alwaysApply: true
+---
+
+# Inline Leaf Commenting
+
+Inline leaf comments give the user a numbered walkthrough of branching, multi-step, or growing code blocks so the structure is easy to follow while reading or reviewing.
+
+## 1. Before coding (ask when useful)
+
+- Before starting a coding edit where inline leaf comments could be useful — such as large blocks, growing or multi-step functions, non-trivial pipelines, loops, or branching logic that may take effort to follow — ask the user whether they want inline leaf commenting for this task.
+- Skip asking for small, obvious, or mechanical edits (for example one-line fixes, typos, renames, or minor config/doc tweaks) and skip re-asking if the user already stated their preference for the current task.
+- Use `AskQuestion` when available (for example: *Yes, add leaf comments* vs. *No leaf comments*).
+
+## 2. When enabled — where and how to write them
+
+- **Do not limit leaf comments to `if` statements or conditional branches.** Use them to break up **any large or growing block of code** — including sequential multi-step logic, loops, data preparation or validation sections, calculations, and multi-branch dispatchers — whenever numbered walkthrough markers help the user understand the flow.
+- Use `## Leaf <label>: <plain-English explanation>`:
+  - Top-level sections, stages, or branches: `## Leaf 1:`, `## Leaf 2:` (or `## Leaf A:`, `## Leaf B:` when matching an existing file convention).
+  - Sub-steps inside a large block or branch: `## Leaf 1a:`, `## Leaf 1b:`, `## Leaf 1c:`, etc.
+- Explain **what the block accomplishes, its invariants, and edge-case handling** in plain English rather than restating syntax.
+
+```python
+## Leaf 1a: Look up exact-date market close by TradeID and strategy bar index.
+price = self._market_data.close(order.trade_id, ctx.today)
+fill_i = self._bars.bar_index(key, ctx.today)
+if price is None:
+    ## Leaf 1b: Missing exact-date close — never invent a price; raise or skip by policy.
+    ...
+
+## Leaf 1c: Resolve fill units (fractional shares for stock, whole contracts for options).
+quantity = self._open_quantity(order, float(price))
+
+## Leaf 1d: Price transaction costs and emit the BUY FillEvent carrying frozen entry limits.
+fill_notional = float(quantity) * float(price)
+commission, slippage = self._fill_costs(
+    order.trade_id,
+    notional=fill_notional,
+    quantity=quantity,
+)
+yield FillEvent(...)
+```
+
+## 3. After coding is done (mandatory cleanup prompt)
+
+- Once all requested code edits are complete, if leaf comments were added or modified, ask the user whether they want to clean them up before finishing (use `AskQuestion` when available):
+  - **Keep as-is** — leave the `## Leaf <label>:` markers in place.
+  - **Strip `Leaf` labels** — convert them to plain `##` comments without `Leaf <label>:` prefixes where the explanation is still useful.
+  - **Remove completely** — delete the added leaf comment lines.
+
+## 4. Commit gate
+
+- Inline leaf comments (`## Leaf ...:` / `# Leaf ...:`) are a **commit gate** (see `QuantTools/.cursor/rules/coding-standards.mdc` and `QuantTools/.cursor/skills/commit-strategy/SKILL.md`).
+- Never stage or commit files containing leaf comments without explicitly asking the user first.
